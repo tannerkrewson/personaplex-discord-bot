@@ -58,8 +58,9 @@ export class TransmitPipeline {
   private speaking = true;
   private silentTicks = 0;
   // RMS below this = silence; after this many consecutive silent 20 ms
-  // frames the Discord speaking flag is cleared (default player behavior
-  // keeps it lit while silence frames flow).
+  // frames the player is paused (stops packet flow, clears the Discord
+  // speaking flag). A direct setSpeaking(false) is insufficient: the
+  // connection re-enables speaking on every sent packet.
   private readonly SILENCE_RMS = 200;
   private readonly SPEAKING_OFF_AFTER = 8; // 160 ms
 
@@ -140,6 +141,18 @@ export class TransmitPipeline {
     this.queue.push(frame);
   }
 
+  /** Drop any packets still buffered in the resource stream (stale silence). */
+  private flushStream() {
+    try {
+      let chunk: Buffer | null;
+      while ((chunk = this.stream.read() as Buffer | null) !== null) {
+        // discard
+      }
+    } catch {
+      /* stream may be destroyed */
+    }
+  }
+
   /** RMS of a 20 ms s16le mono 24 kHz frame. */
   private isSilent(frame: Buffer): boolean {
     let sumSq = 0;
@@ -165,20 +178,23 @@ export class TransmitPipeline {
       this.silentTicks++;
       if (this.speaking && this.silentTicks >= this.SPEAKING_OFF_AFTER) {
         this.speaking = false;
+        this.flushStream();
         try {
-          this.connection.setSpeaking(false);
+          this.player.pause();
         } catch {
-          /* connection may not be ready */
+          /* not playing yet */
         }
       }
     } else {
       this.silentTicks = 0;
       if (!this.speaking) {
         this.speaking = true;
+        // Discard silence buffered while paused so speech is not delayed.
+        this.flushStream();
         try {
-          this.connection.setSpeaking(true);
+          this.player.unpause();
         } catch {
-          /* connection may not be ready */
+          /* not paused */
         }
       }
     }

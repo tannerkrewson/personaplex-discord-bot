@@ -349,6 +349,35 @@ class Session:
         STATE["active_sessions"] += 1
         STATE["total_sessions"] += 1
         try:
+            # CRITICAL: read the bot's start message BEFORE connecting to the
+            # native server. voice/text_prompt/seed come from it; connecting
+            # first would silently build the native URL from the adapter
+            # defaults (the bug that made /persona and /voice no-ops).
+            start_msg = None
+            async for msg in self.bot_ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        obj = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("type") == "start":
+                        start_msg = obj
+                        break
+                    if obj.get("type") == "close":
+                        return
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    return
+            if start_msg is None:
+                return
+            self.start_cfg = start_msg
+            log.info(
+                "session start voice=%s seed=%s",
+                start_msg.get("voice"), start_msg.get("seed"),
+            )
             http_session = await self.connect_native()
             if http_session is None:
                 return
@@ -358,7 +387,7 @@ class Session:
             self.bot_sender_task = asyncio.create_task(self.bot_sender_loop())
             self.metrics_task = asyncio.create_task(self.metrics_loop())
 
-            # Read bot messages (start JSON + binary audio frames).
+            # Read the remaining bot messages (binary audio frames + close).
             try:
                 async for msg in self.bot_ws:
                     if msg.type == aiohttp.WSMsgType.TEXT:
@@ -366,13 +395,7 @@ class Session:
                             obj = json.loads(msg.data)
                         except json.JSONDecodeError:
                             continue
-                        if obj.get("type") == "start":
-                            self.start_cfg = obj
-                            log.info(
-                                "session start voice=%s seed=%s",
-                                obj.get("voice"), obj.get("seed"),
-                            )
-                        elif obj.get("type") == "close":
+                        if obj.get("type") == "close":
                             break
                     elif msg.type == aiohttp.WSMsgType.BINARY:
                         data = msg.data
