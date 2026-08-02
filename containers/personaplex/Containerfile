@@ -1,0 +1,67 @@
+FROM docker.io/nvidia/cuda:13.0.0-cudnn-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/cache/huggingface \
+    TRANSFORMERS_CACHE=/cache/huggingface \
+    TORCH_HOME=/cache/torch
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3.12 \
+      python3.12-venv \
+      python3-pip \
+      git \
+      git-lfs \
+      build-essential \
+      pkg-config \
+      libopus-dev \
+      ffmpeg \
+      curl \
+      ca-certificates \
+      tini \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY vendor/personaplex /app/personaplex
+COPY vendor/ComfyUI_PersonaPlexMF /app/quantized-upstream
+COPY containers/personaplex /app/container
+
+RUN python3.12 -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+
+RUN python -m pip install --upgrade pip wheel setuptools
+
+# Blackwell-compatible PyTorch (cu130).
+RUN python -m pip install torch torchvision torchaudio \
+      --index-url https://download.pytorch.org/whl/cu130
+
+# Install the moshi package WITHOUT its dependency metadata so the cu130 torch
+# above is kept; install the remaining runtime deps explicitly.
+RUN python -m pip install -e /app/personaplex/moshi --no-deps \
+ && python -m pip install \
+      "numpy>=1.26,<2.2" \
+      "safetensors>=0.4.0,<0.5" \
+      "huggingface-hub>=0.24,<0.25" \
+      "einops==0.7" \
+      "sentencepiece==0.2" \
+      "sounddevice==0.5" \
+      "sphn>=0.1.4,<0.2" \
+      "aiohttp>=3.10.5,<3.11"
+
+# Runtime extras for quantization, health, and diagnostics.
+RUN python -m pip install \
+      accelerate \
+      bitsandbytes \
+      aiohttp \
+      websockets \
+      numpy \
+      scipy \
+      soundfile \
+      psutil
+
+EXPOSE 8998 9000
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/app/container/entrypoint.sh"]

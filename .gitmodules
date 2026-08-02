@@ -1,0 +1,6 @@
+[submodule "vendor/personaplex"]
+	path = vendor/personaplex
+	url = https://github.com/NVIDIA/personaplex.git
+[submodule "vendor/ComfyUI_PersonaPlexMF"]
+	path = vendor/ComfyUI_PersonaPlexMF
+	url = https://github.com/squarewulf/ComfyUI_PersonaPlexMF.git

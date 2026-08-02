@@ -1,0 +1,80 @@
+services:
+  personaplex:
+    build:
+      context: .
+      dockerfile: containers/personaplex/Containerfile
+    image: localhost/persona-plex-discord-bot/personaplex:latest
+    environment:
+      HF_TOKEN: ${HF_TOKEN}
+      HF_HOME: /cache/huggingface
+      PERSONAPLEX_MODEL: nvidia/personaplex-7b-v1
+      PERSONAPLEX_MODE: ${PERSONAPLEX_MODE:-8bit}
+      PERSONAPLEX_SEED: ${PERSONAPLEX_SEED:-42424242}
+    volumes:
+      - ./cache/huggingface:/cache/huggingface:Z
+      - ./config:/config:ro,Z
+      - ./diagnostics:/diagnostics:Z
+    devices:
+      - nvidia.com/gpu=all
+    security_opt:
+      - label=disable
+    ports:
+      - "127.0.0.1:8998:8998"
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 600s
+    restart: unless-stopped
+
+  protocol-adapter:
+    build:
+      context: .
+      dockerfile: containers/protocol-adapter/Containerfile
+    image: localhost/persona-plex-discord-bot/protocol-adapter:latest
+    environment:
+      PERSONAPLEX_URL: ws://personaplex:8998
+      PERSONAPLEX_HEALTH_URL: http://personaplex:9000
+      PERSONAPLEX_VOICE: ${PERSONAPLEX_VOICE:-NATF2}
+      PERSONAPLEX_TEXT_PROMPT: ${PERSONAPLEX_TEXT_PROMPT}
+      PERSONAPLEX_SEED: ${PERSONAPLEX_SEED:-42424242}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DIAGNOSTICS_DIR: /diagnostics
+    depends_on:
+      personaplex:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8765:8765"
+      - "127.0.0.1:8766:8766"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8766/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  discord-bot:
+    build:
+      context: .
+      dockerfile: containers/discord-bot/Containerfile
+    image: localhost/persona-plex-discord-bot/discord-bot:latest
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:-}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
+      PERSONAPLEX_URL: ws://protocol-adapter:8765/session
+      PERSONAPLEX_HEALTH_URL: http://protocol-adapter:8766
+      PERSONAPLEX_VOICE: ${PERSONAPLEX_VOICE:-NATF2}
+      PERSONAPLEX_TEXT_PROMPT: ${PERSONAPLEX_TEXT_PROMPT}
+      PERSONAPLEX_SEED: ${PERSONAPLEX_SEED:-42424242}
+      ACTIVE_SPEAKER_RELEASE_MS: ${ACTIVE_SPEAKER_RELEASE_MS:-500}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DIAGNOSTICS_DIR: /diagnostics
+    depends_on:
+      protocol-adapter:
+        condition: service_healthy
+    volumes:
+      - ./diagnostics:/diagnostics:Z
+    restart: "no"

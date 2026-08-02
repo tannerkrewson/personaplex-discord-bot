@@ -1,6 +1,33 @@
-
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
 .beads-credential-key
 .beads/proxieddb/
+
+# Credentials
+.env
+.env.*
+!.env.example
+
+# Runtime state and caches
+cache/
+state/
+diagnostics/*.log
+diagnostics/*.wav
+diagnostics/*.raw
+diagnostics/*.pcm
+diagnostics/*.jsonl
+
+# Node / Python build artifacts
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+
+# TLS
+cert.pem
+key.pem
+ssl/
+
+.DS_Store

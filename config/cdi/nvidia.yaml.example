@@ -1,0 +1,32 @@
+cdiVersion: 0.5.0
+kind: nvidia.com/gpu
+devices:
+  - name: all
+    containerEdits:
+      env:
+        - NVIDIA_VISIBLE_DEVICES=all
+        - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      deviceNodes:
+        - path: /dev/nvidia0
+        - path: /dev/nvidiactl
+        - path: /dev/nvidia-modeset
+        - path: /dev/nvidia-uvm
+        - path: /dev/nvidia-uvm-tools
+        - path: /dev/nvidia-caps/nvidia-cap1
+        - path: /dev/nvidia-caps/nvidia-cap2
+      mounts:
+        - hostPath: /usr/lib64/libcuda.so.610.43.03
+          containerPath: /usr/lib/x86_64-linux-gnu/libcuda.so.610.43.03
+          options: ["rbind"]
+        - hostPath: /usr/lib64/libcuda.so.1
+          containerPath: /usr/lib/x86_64-linux-gnu/libcuda.so.1
+          options: ["rbind"]
+        - hostPath: /usr/lib64/libnvidia-ml.so.610.43.03
+          containerPath: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.610.43.03
+          options: ["rbind"]
+        - hostPath: /usr/lib64/libnvidia-ml.so.1
+          containerPath: /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+          options: ["rbind"]
+        - hostPath: /usr/bin/nvidia-smi
+          containerPath: /usr/bin/nvidia-smi
+          options: ["rbind"]
