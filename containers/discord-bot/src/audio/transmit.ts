@@ -70,7 +70,13 @@ export class TransmitPipeline {
       outChannels: 2,
     });
     this.encoder = new prism.opus.Encoder({ rate: 48000, channels: 2, frameSize: 960 });
-    this.stream = new PassThrough({ highWaterMark: 1024 * 1024 });
+    // CRITICAL: objectMode PassThrough. In byte mode, read() coalesces all
+    // pending packets into one chunk; the AudioPlayer would then send a
+    // multi-packet blob as a single Opus/RTP payload, which Discord's
+    // decoder mangles (robotic/glitched/quiet audio). In object mode each
+    // write (one Opus packet from the encoder) is read back as exactly one
+    // packet.
+    this.stream = new PassThrough({ objectMode: true, highWaterMark: 512 });
     this.resource = createAudioResource(this.stream, { inputType: StreamType.Opus });
     this.debug?.onResource?.(this.stream);
 

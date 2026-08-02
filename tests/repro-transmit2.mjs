@@ -14,6 +14,8 @@ const OUT_WAV = `${DIAG}/transmit-repro2.wav`;
 
 // Stub connection: consumes the player's prepared packets.
 const consumedPackets = [];
+const consumedBins = [];
+setInterval(() => { consumedBins.push({ t: Date.now() - t0, n: consumedPackets.length }); }, 1000);
 const stubConn = {
   state: { status: "ready" },
   subscribe(player) { player.subscribe(this); }, // mirror VoiceConnection.subscribe
@@ -84,6 +86,10 @@ await pipeline.stop();
 
 const pcm = Buffer.concat(decodedPcm);
 fs.writeFileSync(OUT_WAV, wavHeader(pcm, 48000, 2));
+fs.writeFileSync(`${DIAG}/transmit-repro2-consumed.opus`, Buffer.concat(consumedPackets.map(p => {
+  const b = Buffer.alloc(2); b.writeUInt16LE(p.length, 0);
+  return Buffer.concat([b, p]);
+})));
 
 metrics.resampler_write_ok = resWrite.ok;
 metrics.resampler_write_backpressured = resWrite.backpressured;
@@ -91,6 +97,7 @@ metrics.encoder_packets = encPackets.n;
 metrics.encoder_first_at_ms = encPackets.firstAt;
 metrics.encoder_last_at_ms = encPackets.lastAt;
 metrics.consumed_packets = consumedPackets.length;
+metrics.consumed_bins = consumedBins;
 metrics.consumed_duration_s = (consumedPackets.length * 20) / 1000;
 metrics.player_state_changes = stateEvents;
 metrics.frames_from_model = framesOut;
