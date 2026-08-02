@@ -49,6 +49,14 @@ export class Resampler {
       { stdio: ["pipe", "pipe", "pipe"] },
     );
     this.stdout = this.proc.stdout;
+    // ffmpeg can exit while a pipe is still writing (teardown, killed
+    // process): without a handler the EPIPE 'error' event crashes the bot.
+    this.proc.stdin.on("error", (e: Error) => {
+      log.debug({ err: e.message }, "resampler stdin error");
+    });
+    this.proc.stdout.on("error", (e: Error) => {
+      log.debug({ err: e.message }, "resampler stdout error");
+    });
     this.proc.stderr.on("data", (d: Buffer) => {
       const s = d.toString("utf8").trim();
       if (s) log.debug({ stderr: s }, "ffmpeg");

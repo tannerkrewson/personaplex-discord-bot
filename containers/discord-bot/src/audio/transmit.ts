@@ -81,13 +81,12 @@ export class TransmitPipeline {
       outChannels: 2,
     });
     this.encoder = new prism.opus.Encoder({ rate: 48000, channels: 2, frameSize: 960 });
-    // CRITICAL: objectMode PassThrough. In byte mode, read() coalesces all
-    // pending packets into one chunk; the AudioPlayer would then send a
-    // multi-packet blob as a single Opus/RTP payload, which Discord's
-    // decoder mangles (robotic/glitched/quiet audio). In object mode each
-    // write (one Opus packet from the encoder) is read back as exactly one
-    // packet.
+    // ffmpeg may exit mid-session (e.g., during teardown); pipe writes then
+    // raise EPIPE on the encoder/stream. Swallow so the process never dies
+    // on an unhandled 'error' event.
+    this.encoder.on("error", () => {});
     this.stream = new PassThrough({ objectMode: true, highWaterMark: 512 });
+    this.stream.on("error", () => {});
     this.resource = createAudioResource(this.stream, { inputType: StreamType.Opus });
     this.debug?.onResource?.(this.stream);
 
@@ -170,7 +169,11 @@ export class TransmitPipeline {
 
   private tick() {
     if (this.stopped) return;
-    if (this.paused) return; // stdin full; waiting for drain (bounded pipeline)
+    // While the player is paused (speaking=false), skip any queued silence
+    // so speech is not delayed by stale silence when the model resumes.
+    if (!this.speaking) {
+      while (this.queue.length && this.isSilent(this.queue[0])) this.queue.shift();
+    }
     const frame = this.queue.length ? this.queue.shift()! : Buffer.alloc(960);
     // Toggle the Discord speaking flag with actual audio activity.
     const silent = this.isSilent(frame);
@@ -185,11 +188,15 @@ export class TransmitPipeline {
           /* not playing yet */
         }
       }
+      // While paused, do NOT feed the resampler: the player isn't reading,
+      // so the stream would fill and backpressure the whole pipeline into a
+      // deadlock (queue overflow + missed resume).
+      if (!this.speaking) return;
     } else {
       this.silentTicks = 0;
       if (!this.speaking) {
         this.speaking = true;
-        // Discard silence buffered while paused so speech is not delayed.
+        // Discard anything buffered while paused so speech is not delayed.
         this.flushStream();
         try {
           this.player.unpause();
@@ -198,6 +205,7 @@ export class TransmitPipeline {
         }
       }
     }
+    if (this.paused) return; // stdin full; waiting for drain (bounded pipeline)
     try {
       const ok = this.resampler.write(frame);
       if (!ok) {

@@ -56,9 +56,7 @@ export class ReceivePipeline {
   }
 
   start() {
-    this.resampler.onExitCb((code) => {
-      log.error({ code }, "input resampler exited unexpectedly; recovery will re-create");
-    });
+    this.resampler.onExitCb((code) => this.handleResamplerExit(code));
     // Speaking events drive the active-speaker policy.
     this.connection.receiver.speaking.on("start", (userId: string) => {
       this.onSpeakingStart(userId);
@@ -67,6 +65,37 @@ export class ReceivePipeline {
       this.onSpeakingEnd(userId);
     });
     log.info("receive pipeline started (one persistent resampler)");
+  }
+
+  private stopping = false;
+
+  private handleResamplerExit(code: number | null) {
+    if (this.stopping) return;
+    log.error({ code }, "input resampler exited unexpectedly; re-creating");
+    this.recreateResampler();
+  }
+
+  /** Replace the ffmpeg resampler and re-pipe any live user streams. */
+  private recreateResampler() {
+    try {
+      this.resampler.close();
+    } catch {
+      /* ignore */
+    }
+    this.resampler = new Resampler({
+      inRate: 48000,
+      inChannels: 2,
+      outRate: 24000,
+      outChannels: 1,
+    });
+    this.resampler.stdout.on("data", (chunk: Buffer) => this.handleResampled(chunk));
+    this.resampler.onExitCb((code) => this.handleResamplerExit(code));
+    for (const u of this.users.values()) {
+      if (u.decoder && u.piped && !u.decoder.destroyed) {
+        u.decoder.pipe(this.resampler.stdin, { end: false });
+      }
+    }
+    log.info("input resampler re-created");
   }
 
   private onSpeakingStart(userId: string) {
@@ -139,6 +168,7 @@ export class ReceivePipeline {
   }
 
   stop() {
+    this.stopping = true;
     for (const u of this.users.values()) {
       try {
         u.decoder?.destroy();

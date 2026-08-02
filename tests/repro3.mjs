@@ -11,6 +11,7 @@ import fs from "node:fs";
 const DIAG = process.env.DIAGNOSTICS_DIR || "diagnostics";
 const consumedPackets = [];
 const consumedBins = [];
+const stateEvents = [];
 const stubConn = {
   state: { status: "ready" },
   subscribe(player) { player.subscribe(this); },
@@ -22,6 +23,9 @@ const stubConn = {
 
 const t0 = Date.now();
 const pipeline = new TransmitPipeline(stubConn); // NO debug hooks — live path
+pipeline.player.on("stateChange", (o, n) => {
+  stateEvents.push(`${(Date.now()-t0).toFixed(0)}ms ${o.status}->${n.status}`);
+});
 setInterval(() => { consumedBins.push({ t: (Date.now() - t0).toFixed(0), n: consumedPackets.length }); }, 2000);
 
 const session = new PersonaSession();
@@ -62,6 +66,7 @@ console.log(JSON.stringify({
   consumed_packets: consumedPackets.length,
   consumed_bins: consumedBins,
   packet_sizes: sizes,
+  player_states: stateEvents,
   frames_from_model: framesOut,
   first_audio_ms: firstAudioAt,
 }, null, 2));
