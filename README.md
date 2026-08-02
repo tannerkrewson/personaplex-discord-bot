@@ -51,31 +51,17 @@ Discord Voice Gateway
 * Rootless Podman 5.x
 * Fedora Silverblue (or any distro) — see CDI setup below
 
-## Fedora Silverblue CDI setup (rootless, no sudo)
+## Fedora Silverblue CDI setup (rootless, podman-only, no sudo)
 
 The host driver (`akmod-nvidia`) provides `/dev/nvidia*` and the driver
 libraries in `/usr/lib64`. Rootless Podman gets the GPU through a
-**CDI** spec. Two options:
-
-### Option A (recommended): NVIDIA Container Toolkit
-
-```bash
-sudo dnf config-manager addrepo --from-repofile=https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo
-sudo rpm-ostree install nvidia-container-toolkit   # reboots Silverblue
-sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-podman run --rm --device nvidia.com/gpu=all --security-opt=label=disable \
-  docker.io/nvidia/cuda:13.0.0-base-ubuntu24.04 nvidia-smi
-```
-
-### Option B (no host changes, user-level spec)
-
-This repository ships a hand-written CDI spec that works rootless without
-installing the toolkit:
+**CDI** spec. No host-layer changes or reboots are needed — everything
+lives in the user's home directory:
 
 ```bash
 cp config/cdi/nvidia.yaml.example ~/.config/cdi/nvidia.yaml
 cp config/cdi/containers.conf.example ~/.config/containers/containers.conf
-# adjust the cdi_spec_dirs path if your $HOME differs
+# adjust the cdi_spec_dirs path in containers.conf if your $HOME differs
 ```
 
 The spec mounts the driver devices, `libcuda.so.1`, `libnvidia-ml.so.1`,

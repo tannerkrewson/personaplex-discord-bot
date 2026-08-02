@@ -29,6 +29,12 @@ from pathlib import Path
 
 import torch
 
+# MUST be set before importing moshi modules: torch_compile_lazy checks the
+# env at DECORATION time, and the quantized dequant path is incompatible with
+# torch.compile/Inductor (also avoids Triton's libcuda probing entirely).
+os.environ.setdefault("NO_TORCH_COMPILE", "1")
+os.environ.setdefault("NO_CUDA_GRAPH", "1")
+
 REPO_DIR = Path("/app/personaplex/moshi")
 RUNTIME_DIR = Path("/app/container/runtime")
 
@@ -38,7 +44,12 @@ sys.path.insert(0, str(RUNTIME_DIR))
 from moshi.models import loaders  # noqa: E402
 from moshi.models.lm import LMModel  # noqa: E402
 
-from quantized_linear import quantize_linear_layers, QuantizedLinear  # noqa: E402
+from quantized_linear import (  # noqa: E402
+    quantize_linear_layers,
+    quantize_attention_in_proj,
+    convert_gating_and_out_proj_to_bnb,
+    QuantizedLinear,
+)
 
 
 # --------------------------------------------------------------------------
@@ -70,26 +81,59 @@ def parse_args():
 # --------------------------------------------------------------------------
 
 class MimiRelay:
-    """Thin wrapper that routes tensors to the Mimi device and back.
+    """Thin wrapper that routes tensors to the Mimi device/dtype and back.
 
-    Lets Mimi live on CPU (8bit-cpu-mimi mode) while the LM runs on CUDA,
-    without changing upstream server code.
+    Lets Mimi live on CPU (8bit-cpu-mimi mode) or in a reduced dtype while
+    the LM runs on CUDA/BF16, without changing upstream server code.
     """
 
     def __init__(self, mimi, out_device: torch.device):
         self._mimi = mimi
         self._out_device = out_device
 
+    @property
+    def _dtype(self):
+        return next(self._mimi.parameters()).dtype
+
     def encode(self, x):
-        codes = self._mimi.encode(x.to(self._mimi.device))
+        codes = self._mimi.encode(x.to(self.device).to(self._dtype))
         return codes.to(self._out_device)
 
     def decode(self, tokens):
-        pcm = self._mimi.decode(tokens.to(self._mimi.device))
-        return pcm.to(self._out_device)
+        pcm = self._mimi.decode(tokens.to(self.device))
+        return pcm.to(self._out_device).float()
 
     def __getattr__(self, name):
         return getattr(self._mimi, name)
+
+    @property
+    def device(self):
+        return next(self._mimi.parameters()).device
+
+
+class StubMimi:
+    """Vestigial second Mimi codec.
+
+    Upstream (server.py, offline.py) loads a second Mimi and calls
+    encode/decode on it, but ALWAYS discards the results (``_ = ...``). It is
+    pure VRAM + compute overhead; this stub keeps the API surface (incl.
+    sample_rate / frame_rate) without allocating anything.
+    """
+
+    sample_rate = 24000
+    frame_rate = 12.5
+
+    def encode(self, x):
+        return None
+
+    def decode(self, tokens):
+        return None
+
+    def streaming_forever(self, *args, **kwargs):
+        pass
+
+    def reset_streaming(self):
+        pass
 
     @property
     def sample_rate(self):
@@ -121,12 +165,15 @@ def download_hf(repo: str, cache_dir: str) -> dict:
 
 def load_mimi(mimi_path: str, device: str, dtype) -> MimiRelay:
     mimi = loaders.get_mimi(mimi_path, "cpu")
-    mimi = mimi.to(dtype=dtype)
+    if dtype is not None:
+        mimi = mimi.to(dtype=dtype)
     out = torch.device(device)
     if device.startswith("cuda"):
         mimi = mimi.to(device=out)
-    print(f"[launch] mimi on {mimi.device} dtype={mimi.dtype} "
-          f"params={sum(p.numel() for p in mimi.parameters()) / 1e6:.1f}M", flush=True)
+    first_param = next(mimi.parameters())
+    n_params = sum(p.numel() for p in mimi.parameters())
+    print(f"[launch] mimi on {first_param.device} dtype={first_param.dtype} "
+          f"params={n_params / 1e6:.1f}M", flush=True)
     return MimiRelay(mimi, out)
 
 
@@ -142,22 +189,28 @@ def load_lm_8bit(moshi_path: str, mode: str, device: str) -> tuple:
     elif mode in ("8bit", "8bit-cpu-mimi"):
         quant_type = "8bit"
 
-    stats = quantize_linear_layers(
-        lm.transformer,
-        only_in="transformer",
-        min_size=1024 * 1024,
-    )
+    if not env_bool("PERSONAPLEX_QUANT_DEPFORMER", True):
+        # Quality-first: keep the depformer at BF16 (slower, ~40 ms/step).
+        from quantized_linear import DEFAULT_SKIP_PATTERNS
+        stats = quantize_linear_layers(lm, min_size=1024 * 1024,
+                                       skip_patterns=DEFAULT_SKIP_PATTERNS + ["depformer"])
+    else:
+        stats = quantize_linear_layers(lm, min_size=1024 * 1024)
     if stats["replaced"] == 0:
         raise RuntimeError(
             f"[launch] FATAL: mode={mode} quantized 0 layers. Refusing to run in "
             f"unquantized BF16 (would OOM). Check module names."
         )
-    print(f"[launch] quantized {stats['replaced']} transformer Linear layers to int8 "
-          f"storage ({quant_type}); skipped {stats['skipped']}", flush=True)
+    n_inproj = quantize_attention_in_proj(lm)
+    bnb_stats = convert_gating_and_out_proj_to_bnb(lm)
+    reduce_kv_context(lm, ctx=int(os.environ.get("PERSONAPLEX_KV_CONTEXT", "1536")))
+    print(f"[launch] quantized {stats['replaced']} transformer Linear layers + "
+          f"{n_inproj} attention in_proj projections to int8 storage ({quant_type}); "
+          f"skipped {stats['skipped']}", flush=True)
 
     lm = lm.to(device=device)
     print(f"[launch] LM moved to {device}", flush=True)
-    return lm, stats
+    return lm, {**stats, "in_proj_patched": n_inproj}
 
 
 def load_lm_offload(moshi_path: str, device: str) -> LMModel:
@@ -181,14 +234,12 @@ def audit_memory(lm, mimi, other_mimi, device: str) -> dict:
 
     for name, p in lm.named_parameters():
         add("lm", [(name, p)], p.element_size())
-        if isinstance(p, torch.Tensor) and name.endswith("weight") and False:
-            pass
     for name, b in lm.named_buffers():
         add("lm", [(name, b)], b.element_size())
     for name, p in mimi._mimi.named_parameters():
         add("mimi", [(name, p)], p.element_size())
-    for name, p in other_mimi._mimi.named_parameters():
-        add("mimi", [(name, p)], p.element_size())
+    for name, p in mimi._mimi.named_buffers():
+        add("mimi", [(name, b)], b.element_size())
 
     # Count QuantizedLinear modules.
     for name, mod in lm.named_modules():
@@ -207,9 +258,47 @@ def audit_memory(lm, mimi, other_mimi, device: str) -> dict:
     }
 
 
+def reduce_kv_context(lm: "LMModel", ctx: int = 1536) -> int:
+    """Shrink the RingKVCache capacity (3000 -> ctx tokens) to save VRAM.
+    A 1536-token context holds ~7.7 s of audio+text history, enough for
+    conversational turn-taking, and frees ~0.8 GiB."""
+    from moshi.modules.transformer import StreamingMultiheadAttention
+    n = 0
+    for name, attn in lm.named_modules():
+        if isinstance(attn, StreamingMultiheadAttention) and attn.context is not None:
+            attn.context = ctx
+            n += 1
+    print(f"[launch] reduced KV context to {ctx} tokens on {n} attention modules", flush=True)
+    return n
+
+
 def build_server_module():
-    """Import moshi.server WITHOUT triggering its module-level main()."""
-    src = (REPO_DIR / "moshi/server.py").read_text()
+    """Import moshi.server WITHOUT triggering its module-level main().
+
+    Prefers the community fork's server.py (vendored at /app/quantized-upstream)
+    which fixes the ``request["seed"]`` bug, adds per-15s timing diagnostics,
+    and yields to the event loop between frames; falls back to upstream with
+    the seed fix applied.
+    """
+    community = Path("/app/quantized-upstream/personaplex_src/moshi/moshi/server.py")
+    src_path = community if community.exists() else (REPO_DIR / "moshi/server.py")
+    src = src_path.read_text()
+    # Upstream bug (present in both copies unless the fork fixed it):
+    # `int(request["seed"])` raises KeyError whenever a seed is passed
+    # (aiohttp Request.__getitem__ reads _state, not query params).
+    buggy_seed = 'seed = int(request["seed"]) if "seed" in request.query else None'
+    fixed_seed = (
+        'seed_value = request.query.get("seed")\n'
+        '        seed = None\n'
+        '        if seed_value is not None:\n'
+        '            try:\n'
+        '                seed = int(seed_value)\n'
+        '            except ValueError:\n'
+        '                clog.log("warning", f"Invalid seed value: {seed_value}")'
+    )
+    if buggy_seed in src:
+        src = src.replace(buggy_seed, fixed_seed)
+        print(f"[launch] patched server.py seed handling ({src_path.name})", flush=True)
     marker = "with torch.no_grad():\n    main()"
     if marker in src:
         src = src.replace(marker, "")
@@ -217,7 +306,7 @@ def build_server_module():
         # Upstream may change; strip any module-level main() call defensively.
         lines = [ln for ln in src.splitlines() if ln.strip() != "main()"]
         src = "\n".join(lines)
-    ns: dict = {}
+    ns: dict = {"__name__": "moshi.server"}
     exec(compile(src, "server.py", "exec"), ns)
     return ns
 
@@ -293,9 +382,18 @@ async def main_async():
           f"capability={torch.cuda.get_device_capability(0)} "
           f"vram={torch.cuda.get_device_properties(0).total_memory / 2**30:.1f} GiB", flush=True)
 
-    if env_bool("PERSONAPLEX_NO_CUDA_GRAPH", False):
-        os.environ["NO_CUDA_GRAPH"] = "1"
-        print("[launch] CUDA graphs disabled via PERSONAPLEX_NO_CUDA_GRAPH", flush=True)
+    # Warm up cuBLAS BEFORE any cuDNN (Mimi) usage. On Blackwell/cu130 the
+    # first-ever cublasCreate fails with ALLOC_FAILED if cuDNN initialized
+    # first; initializing cuBLAS early avoids the failure entirely.
+    _w = torch.ones(8, 8, device=device)
+    _w = _w @ _w
+    torch.cuda.synchronize()
+    print("[launch] cuBLAS warmed up before cuDNN usage", flush=True)
+
+    if env_bool("PERSONAPLEX_CUDA_GRAPH", False):
+        # Escape hatch: force CUDA graphs back on (likely OOMs with dequant).
+        os.environ.pop("NO_CUDA_GRAPH", None)
+        print("[launch] CUDA graphs ENABLED via PERSONAPLEX_CUDA_GRAPH (may OOM)", flush=True)
 
     paths = download_hf(args.hf_repo, args.cache_dir)
     print("[launch] model files downloaded", flush=True)
@@ -305,8 +403,9 @@ async def main_async():
         mimi_device = "cpu"
         print("[launch] 8bit-cpu-mimi: Mimi codec will run on CPU", flush=True)
 
-    mimi = load_mimi(paths["mimi"], mimi_device, torch.bfloat16)
-    other_mimi = load_mimi(paths["mimi"], mimi_device, torch.bfloat16)
+    mimi = load_mimi(paths["mimi"], mimi_device, torch.float16)
+    other_mimi = StubMimi()
+    print("[launch] other_mimi stubbed (upstream discards its output; saves VRAM)", flush=True)
 
     if args.mode in ("8bit", "4bit", "8bit-cpu-mimi"):
         lm, qstats = load_lm_8bit(paths["moshi"], args.mode, "cuda")
@@ -351,8 +450,17 @@ async def main_async():
     ServerState.handle_chat = _wrapped_handle
 
     print("[launch] warming up the model...", flush=True)
+    free_mem, total_mem = torch.cuda.mem_get_info()
+    print(f"[launch] free VRAM before warmup: {free_mem / 2**30:.2f} GiB / {total_mem / 2**30:.2f} GiB "
+          f"(allocated {torch.cuda.memory_allocated(device) / 2**30:.2f} GiB)", flush=True)
     t0 = time.time()
-    state.warmup()
+    try:
+        state.warmup()
+    except Exception:
+        print(f"[launch] warmup FAILED: allocated={torch.cuda.memory_allocated(device) / 2**30:.2f} GiB "
+              f"reserved={torch.cuda.memory_reserved(device) / 2**30:.2f} GiB "
+              f"max_alloc={torch.cuda.max_memory_allocated(device) / 2**30:.2f} GiB", flush=True)
+        raise
     torch.cuda.synchronize()
     print(f"[launch] warmup done in {time.time() - t0:.1f}s", flush=True)
     vram_after_warmup = torch.cuda.memory_allocated(device) / 2**30
@@ -384,10 +492,15 @@ async def main_async():
         flush=True,
     )
 
-    await asyncio.gather(
-        web._run_app(app, host=args.host, port=args.port, print=None),
-        web._run_app(health_app, host=args.host, port=args.health_port, print=None),
-    )
+    # The upstream server runs ``web.run_app`` inside a module-level
+    # ``torch.no_grad()`` (main() blocks forever). We stripped that for the
+    # quantized loader, so request handlers run WITHOUT no_grad and the
+    # mimi.decode(...).numpy() path crashes. Restore it here.
+    with torch.no_grad():
+        await asyncio.gather(
+            web._run_app(app, host=args.host, port=args.port, print=None),
+            web._run_app(health_app, host=args.host, port=args.health_port, print=None),
+        )
 
 
 if __name__ == "__main__":

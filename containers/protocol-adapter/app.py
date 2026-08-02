@@ -82,17 +82,24 @@ class Session:
         self.bot_ws = ws
         self.input_q: deque[bytes] = deque(maxlen=INPUT_QUEUE_FRAMES)
         self.output_q: deque[tuple[bytes, float]] = deque(maxlen=OUTPUT_QUEUE_FRAMES)
+        # Outbound OGG pages to the native server, decoupled from the encoder
+        # so network backpressure (server busy computing) never stalls input
+        # consumption. Bounded: drop OLDEST pages when the model can't keep up.
+        self.out_q: deque[bytes] = deque(maxlen=8)  # ~640 ms of audio
+        self.dropped_out_pages = 0
         self.dropped_input = 0
         self.dropped_output = 0
         self.native_ws: aiohttp.ClientWebSocketResponse | None = None
         self.native_task: asyncio.Task | None = None
         self.encoder_task: asyncio.Task | None = None
+        self.native_sender_task: asyncio.Task | None = None
         self.native_reader_task: asyncio.Task | None = None
         self.bot_sender_task: asyncio.Task | None = None
         self.metrics_task: asyncio.Task | None = None
         self.closed = asyncio.Event()
         self.start_cfg: dict | None = None
         self.ready_sent = asyncio.Event()
+        self.native_ready = asyncio.Event()
         self.model_step_times: deque[float] = deque(maxlen=32)
         self.started_at = time.time()
         self.last_audio_out_ts: float | None = None
@@ -130,6 +137,7 @@ class Session:
             "model_step_ms": round(step, 1),
             "dropped_input_frames": self.dropped_input,
             "dropped_output_frames": self.dropped_output,
+            "dropped_out_pages": self.dropped_out_pages,
             "uptime_s": round(now - self.started_at, 1),
         }
 
@@ -179,11 +187,44 @@ class Session:
 
     # -- tasks -------------------------------------------------------------
 
+    async def _encoder_tick(self) -> None:
+        frame = None
+        if self.input_q:
+            frame = self.input_q.popleft()
+        else:
+            frame = bytes(FRAME_BYTES)  # silence
+        self.pcm_inbuf += frame
+        while len(self.pcm_inbuf) >= FRAME_BYTES:
+            chunk = self.pcm_inbuf[:FRAME_BYTES]
+            del self.pcm_inbuf[:FRAME_BYTES]
+            pcm = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+            self.opus_writer.append_pcm(pcm)
+            opus = self.opus_writer.read_bytes()
+            if opus:
+                if len(self.out_q) >= self.out_q.maxlen:
+                    self.out_q.popleft()
+                    self.dropped_out_pages += 1
+                self.out_q.append(bytes([MSG_AUDIO]) + opus)
+
     async def encoder_loop(self):
         """Pop bot PCM frames (or silence) on a 20 ms cadence, encode to Opus,
-        send to the native server. Keeps the model stream continuous."""
+        send to the native server. Keeps the model stream continuous.
+
+        Uses the sphn 0.1 API (append_pcm buffers, read_bytes drains) — the
+        same sphn version the native server uses; 0.2.x opus packets do NOT
+        decode in the server's 0.1.x reader.
+
+        CRITICAL: waits for the native handshake before sending anything.
+        The server's ``is_alive()`` polling consumes WS messages during
+        system-prompt loading; if we sent the OGG header page early it would
+        be eaten and the server's OGG reader would die on the headerless
+        stream ("sending on a closed channel").
+        """
         next_deadline = time.monotonic()
         while not self.closed.is_set():
+            if not self.native_ready.is_set():
+                await asyncio.sleep(0.005)
+                continue
             now = time.monotonic()
             if now < next_deadline:
                 await asyncio.sleep(next_deadline - now)
@@ -191,25 +232,44 @@ class Session:
             next_deadline += 0.020
             if next_deadline < time.monotonic() - 0.050:
                 next_deadline = time.monotonic() + 0.020  # drift correction
+            try:
+                await self._encoder_tick()
+            except Exception as e:
+                log.exception("encoder tick failed: %s", e)
+                return
 
-            frame = None
-            if self.input_q:
-                frame = self.input_q.popleft()
-            else:
-                frame = bytes(FRAME_BYTES)  # silence
+    async def _encoder_tick(self) -> None:
+        frame = None
+        if self.input_q:
+            frame = self.input_q.popleft()
+        else:
+            frame = bytes(FRAME_BYTES)  # silence
+        self.pcm_inbuf += frame
+        while len(self.pcm_inbuf) >= FRAME_BYTES:
+            chunk = self.pcm_inbuf[:FRAME_BYTES]
+            del self.pcm_inbuf[:FRAME_BYTES]
+            pcm = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+            self.opus_writer.append_pcm(pcm)
+            opus = self.opus_writer.read_bytes()
+            if opus:
+                if len(self.out_q) >= self.out_q.maxlen:
+                    self.out_q.popleft()
+                    self.dropped_out_pages += 1
+                self.out_q.append(bytes([MSG_AUDIO]) + opus)
 
-            self.pcm_inbuf += frame
-            while len(self.pcm_inbuf) >= FRAME_BYTES:
-                chunk = self.pcm_inbuf[:FRAME_BYTES]
-                del self.pcm_inbuf[:FRAME_BYTES]
-                pcm = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
-                opus = self.opus_writer.append_pcm(pcm)
-                if opus and self.native_ws and not self.native_ws.closed:
-                    try:
-                        await self.native_ws.send_bytes(bytes([MSG_AUDIO]) + opus)
-                    except Exception as e:
-                        log.warning("native send failed: %s", e)
-                        return
+    async def native_sender_loop(self):
+        """Drain the outbound page queue to the native server. May block on
+        network backpressure; the encoder is decoupled so it never stalls."""
+        while not self.closed.is_set():
+            if not self.out_q or not self.native_ws or self.native_ws.closed:
+                await asyncio.sleep(0.005)
+                continue
+            msg = self.out_q.popleft()
+            try:
+                await self.native_ws.send_bytes(msg)
+            except Exception as e:
+                log.warning("native send failed: %s", e)
+                return
 
     async def native_reader_loop(self):
         """Read native messages: decode Opus audio to PCM frames for the bot;
@@ -229,6 +289,7 @@ class Session:
                 payload = data[1:]
                 try:
                     if kind == MSG_HANDSHAKE:
+                        self.native_ready.set()
                         if not self.ready_sent.is_set():
                             await self.bot_ws.send_str(
                                 json.dumps({"type": "ready", "sample_rate": SAMPLE_RATE})
@@ -236,7 +297,8 @@ class Session:
                             self.ready_sent.set()
                     elif kind == MSG_AUDIO:
                         t0 = time.time()
-                        pcm_f = self.opus_reader.append_bytes(payload)
+                        self.opus_reader.append_bytes(payload)
+                        pcm_f = self.opus_reader.read_pcm()
                         if pcm_f is not None and len(pcm_f):
                             pcm_i = np.clip(pcm_f * 32768.0, -32768, 32767).astype(np.int16)
                             self.pcm_outbuf += pcm_i.tobytes()
@@ -291,6 +353,7 @@ class Session:
             if http_session is None:
                 return
             self.encoder_task = asyncio.create_task(self.encoder_loop())
+            self.native_sender_task = asyncio.create_task(self.native_sender_loop())
             self.native_reader_task = asyncio.create_task(self.native_reader_loop())
             self.bot_sender_task = asyncio.create_task(self.bot_sender_loop())
             self.metrics_task = asyncio.create_task(self.metrics_loop())
@@ -327,11 +390,11 @@ class Session:
                         break
             finally:
                 self.closed.set()
-                for t in (self.encoder_task, self.native_reader_task,
+                for t in (self.encoder_task, self.native_sender_task, self.native_reader_task,
                           self.bot_sender_task, self.metrics_task):
                     if t:
                         t.cancel()
-                for t in (self.encoder_task, self.native_reader_task,
+                for t in (self.encoder_task, self.native_sender_task, self.native_reader_task,
                           self.bot_sender_task, self.metrics_task):
                     if t:
                         try:

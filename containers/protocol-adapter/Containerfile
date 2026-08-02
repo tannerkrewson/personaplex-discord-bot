@@ -18,7 +18,7 @@ COPY tests /app/tests
 RUN python -m pip install --upgrade pip wheel \
  && python -m pip install \
       "aiohttp>=3.10.5,<3.11" \
-      "sphn>=0.2,<0.3" \
+      "sphn==0.1.12" \
       "numpy>=1.26,<2.2"
 
 EXPOSE 8765 8766

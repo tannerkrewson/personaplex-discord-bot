@@ -7,6 +7,12 @@ export HF_HOME="${HF_HOME:-/cache/huggingface}"
 export PERSONAPLEX_MODE="${PERSONAPLEX_MODE:-8bit}"
 export PERSONAPLEX_MODEL="${PERSONAPLEX_MODEL:-nvidia/personaplex-7b-v1}"
 export PERSONAPLEX_PORT="${PERSONAPLEX_PORT:-8998}"
+# Reduce allocator fragmentation (plan §17).
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+# Eager execution only: the quantized dequant path is incompatible with
+# torch.compile (must be set before any moshi import) and CUDA graphs.
+export NO_TORCH_COMPILE="${NO_TORCH_COMPILE:-1}"
+export NO_CUDA_GRAPH="${NO_CUDA_GRAPH:-1}"
 
 python - <<'PY'
 import torch

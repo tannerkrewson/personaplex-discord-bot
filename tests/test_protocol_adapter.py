@@ -106,9 +106,11 @@ async def fetch_health(session: aiohttp.ClientSession, url: str) -> dict | None:
 async def run_test(args) -> dict:
     metrics: dict = {}
     output_frames: list[bytes] = []
+    output_ts: list[float] = []
     input_frames: list[bytes] = []
     queue_events: list[dict] = []
     first_audio_at: float | None = None
+    last_output_at: float | None = None
     last_input_at: float = 0.0
     t_start = time.monotonic()
 
@@ -127,16 +129,18 @@ async def run_test(args) -> dict:
 
             async def sender():
                 nonlocal last_input_at, ready
-                # Wait for ready, then stream in wall-clock time.
+                # Wait for ready, then stream in wall-clock time. Baseline the
+                # pacing at ready so a slow handshake never bursts the queue.
                 while not ready:
                     await asyncio.sleep(0.01)
                 frame_ms = 0.020
+                base = time.monotonic()
                 for i in range(0, len(fixture), FRAME_BYTES):
                     frame = fixture[i : i + FRAME_BYTES]
                     input_frames.append(frame)
                     await ws.send_bytes(frame)
                     last_input_at = time.monotonic()
-                    target = t_start + (i // FRAME_BYTES) * frame_ms
+                    target = base + (i // FRAME_BYTES) * frame_ms
                     now = time.monotonic()
                     if target > now:
                         await asyncio.sleep(target - now)
@@ -160,7 +164,9 @@ async def run_test(args) -> dict:
                     if data:
                         if first_audio_at is None:
                             first_audio_at = time.monotonic() - t_start
+                        last_output_at = time.monotonic() - t_start
                         output_frames.append(data)
+                        output_ts.append(time.monotonic() - t_start)
                 elif msg.type == aiohttp.WSMsgType.TEXT:
                     try:
                         obj = json.loads(msg.data)
@@ -193,7 +199,24 @@ async def run_test(args) -> dict:
     metrics["output_rms"] = round(rms(output_pcm), 1)
     metrics["first_audio_latency_s"] = round(first_audio_at, 3) if first_audio_at is not None else None
     metrics["wall_s"] = round(wall, 3)
-    metrics["realtime_factor"] = round(wall / input_duration, 3) if input_duration else None
+    # Streaming realtime factor over a SUSTAINED interval (plan §14): exclude
+    # the first seconds of generation (model warmup/system-prompt tail) and
+    # measure the steady-state rate over the last 10 s of received output.
+    if first_audio_at is not None and len(output_ts) > 1:
+        end = last_output_at or (wall - t_start)
+        window_start = max(first_audio_at, end - 10.0)
+        in_window = [t for t in output_ts if t >= window_start]
+        if len(in_window) >= 2:
+            win_audio = len(in_window) * 0.020
+            win_wall = max(in_window[-1] - in_window[0], 0.001)
+            metrics["generation_wall_s"] = round(win_wall, 3)
+            metrics["realtime_factor"] = round(win_wall / win_audio, 3)
+        else:
+            metrics["generation_wall_s"] = None
+            metrics["realtime_factor"] = None
+    else:
+        metrics["generation_wall_s"] = None
+        metrics["realtime_factor"] = None
     metrics["input_frames"] = len(input_frames)
     metrics["output_frames"] = len(output_frames)
     metrics["queue_events"] = len(queue_events)

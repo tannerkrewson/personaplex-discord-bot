@@ -9,6 +9,7 @@ services:
       HF_HOME: /cache/huggingface
       PERSONAPLEX_MODEL: nvidia/personaplex-7b-v1
       PERSONAPLEX_MODE: ${PERSONAPLEX_MODE:-8bit}
+      PERSONAPLEX_QUANT_DEPFORMER: ${PERSONAPLEX_QUANT_DEPFORMER:-0}
       PERSONAPLEX_SEED: ${PERSONAPLEX_SEED:-42424242}
     volumes:
       - ./cache/huggingface:/cache/huggingface:Z
@@ -45,6 +46,8 @@ services:
     depends_on:
       personaplex:
         condition: service_healthy
+    volumes:
+      - ./diagnostics:/diagnostics:Z
     ports:
       - "127.0.0.1:8765:8765"
       - "127.0.0.1:8766:8766"

@@ -1,0 +1,86 @@
+{
+  "input_duration_s": 15.0,
+  "health_before": {
+    "status": "ok",
+    "model_loaded": true,
+    "mode": "8bit",
+    "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+    "vram_total_gib": 15.51,
+    "vram_allocated_gib": 10.46,
+    "vram_reserved_gib": 10.55,
+    "model_repo": "nvidia/personaplex-7b-v1",
+    "active_ws_sessions": 0,
+    "seed": 42424242,
+    "memory_audit": {
+      "total_model_bytes": 10324766338,
+      "by_precision": {
+        "torch.bfloat16": {
+          "elements": 1794740224,
+          "bytes": 3589480448
+        },
+        "torch.int8": {
+          "elements": 6576668672,
+          "bytes": 6576668672
+        },
+        "torch.float16": {
+          "elements": 79308609,
+          "bytes": 158617218
+        }
+      },
+      "quantized_layers": 0
+    },
+    "uptime_s": 443.9
+  },
+  "health_after": {
+    "status": "ok",
+    "model_loaded": true,
+    "mode": "8bit",
+    "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+    "vram_total_gib": 15.51,
+    "vram_allocated_gib": 10.46,
+    "vram_reserved_gib": 10.55,
+    "model_repo": "nvidia/personaplex-7b-v1",
+    "active_ws_sessions": 1,
+    "seed": 42424242,
+    "memory_audit": {
+      "total_model_bytes": 10324766338,
+      "by_precision": {
+        "torch.bfloat16": {
+          "elements": 1794740224,
+          "bytes": 3589480448
+        },
+        "torch.int8": {
+          "elements": 6576668672,
+          "bytes": 6576668672
+        },
+        "torch.float16": {
+          "elements": 79308609,
+          "bytes": 158617218
+        }
+      },
+      "quantized_layers": 0
+    },
+    "uptime_s": 473.9
+  },
+  "output_duration_s": 22.16,
+  "output_bytes": 1063680,
+  "output_rms": 694.3,
+  "first_audio_latency_s": 7.781,
+  "wall_s": 30.067,
+  "generation_wall_s": 9.96,
+  "realtime_factor": 1.004,
+  "input_frames": 750,
+  "output_frames": 1108,
+  "queue_events": 30,
+  "max_input_queue_ms": 40,
+  "max_output_queue_ms": 0,
+  "dropped_input_frames": 0,
+  "dropped_output_frames": 0,
+  "output_queue_growing": false,
+  "server_mode": "8bit",
+  "mode_ok": true,
+  "pass": false,
+  "failures": [
+    "realtime factor 1.004 > 1.0"
+  ]
+}
