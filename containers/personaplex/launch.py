@@ -35,8 +35,8 @@ RUNTIME_DIR = Path("/app/container/runtime")
 sys.path.insert(0, str(REPO_DIR))
 sys.path.insert(0, str(RUNTIME_DIR))
 
-from moshi.moshi.models import loaders  # noqa: E402
-from moshi.moshi.models.lm import LMModel  # noqa: E402
+from moshi.models import loaders  # noqa: E402
+from moshi.models.lm import LMModel  # noqa: E402
 
 from quantized_linear import quantize_linear_layers, QuantizedLinear  # noqa: E402
 

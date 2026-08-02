@@ -378,8 +378,12 @@ async def main():
 
     app = web.Application()
     app.router.add_get("/session", handle_session)
-    app.router.add_get("/healthz", handle_healthz)
     app.router.add_get("/", handle_healthz)
+
+    # Separate health app on port 8766 (plan §7).
+    health_app = web.Application()
+    health_app.router.add_get("/healthz", handle_healthz)
+    health_app.router.add_get("/", handle_healthz)
 
     # Native server reachability monitor (for /healthz) — uses the
     # personaplex HTTP health endpoint, never opens model sessions.
@@ -402,7 +406,10 @@ async def main():
 
     monitor = asyncio.create_task(native_monitor())
     try:
-        await web._run_app(app, host="0.0.0.0", port=8765, print=None)
+        await asyncio.gather(
+            web._run_app(app, host="0.0.0.0", port=8765, print=None),
+            web._run_app(health_app, host="0.0.0.0", port=8766, print=None),
+        )
     finally:
         monitor.cancel()
 
