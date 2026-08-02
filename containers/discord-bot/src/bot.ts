@@ -45,6 +45,7 @@ class VoiceSession {
   receive: ReceivePipeline;
   transmit: TransmitPipeline;
   private silenceTimer: NodeJS.Timeout | null = null;
+  private statusTimer: NodeJS.Timeout | null = null;
   private lastInputAt = 0;
   private startedAt = Date.now();
   private lastMetrics: Record<string, unknown> = {};
@@ -105,6 +106,29 @@ class VoiceSession {
       }
     }, 20);
     this.silenceTimer.unref();
+
+    // Periodic live diagnostics: player/queue state every 5 s.
+    this.statusTimer = setInterval(() => {
+      const st = this.status();
+      log.info(
+        {
+          guild_id: this.guildId,
+          model_ready: st.model_ready,
+          active_speaker: st.active_speaker,
+          input_q: st.queues.input_queue_ms,
+          output_q: st.queues.output_queue_ms,
+          model_step_ms: st.queues.model_step_ms,
+          dropped_in: st.queues.dropped_input_frames,
+          dropped_out: st.queues.dropped_output_frames,
+          tx_queue: st.transmit.queue_frames,
+          tx_dropped: st.transmit.dropped_frames,
+          tx_frames: st.transmit.frames,
+          rx_frames: st.receive.frames_sent,
+        },
+        "session status",
+      );
+    }, 5000);
+    this.statusTimer.unref();
   }
 
   noteInputFrame() {
@@ -127,6 +151,7 @@ class VoiceSession {
 
   async stop() {
     if (this.silenceTimer) clearInterval(this.silenceTimer);
+    if (this.statusTimer) clearInterval(this.statusTimer);
     this.persona.close();
     this.receive.stop();
     await this.transmit.stop();

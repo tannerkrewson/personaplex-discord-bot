@@ -21,6 +21,15 @@ export const OUT_FRAME_BYTES = 3840; // 20 ms of s16le stereo @ 48 kHz
 const OUTPUT_QUEUE_FRAMES = 15;
 const FRAME_MS = 20;
 
+export interface TransmitDebugHooks {
+  /** Called with every Opus packet the pipeline encodes (diagnostics). */
+  onOpus?: (packet: Buffer) => void;
+  /** Called once with the Opus resource stream (replaces the player as consumer). */
+  onResource?: (stream: NodeJS.ReadableStream) => void;
+  /** Skip player.play() (diagnostics): the caller consumes the resource stream itself. */
+  noPlayer?: boolean;
+}
+
 /**
  * Transmit pipeline: model output (24 kHz mono s16le frames) -> persistent
  * FFmpeg resampler (-> 48 kHz stereo) -> Opus encoder -> AudioResource ->
@@ -32,7 +41,7 @@ const FRAME_MS = 20;
  * dropped and counted.
  */
 export class TransmitPipeline {
-  private player: AudioPlayer;
+  readonly player: AudioPlayer;
   private resource: AudioResource;
   private resampler: Resampler;
   private encoder: Transform;
@@ -42,10 +51,17 @@ export class TransmitPipeline {
   private scheduler: NodeJS.Timeout | null = null;
   private stopped = false;
   private frameCounter = 0;
+  private paused = false;
 
-  constructor(private connection: VoiceConnection) {
+  constructor(private connection: VoiceConnection, private debug?: TransmitDebugHooks) {
     this.player = createAudioPlayer({
-      behaviors: { noSubscriber: NoSubscriberBehavior.Play },
+      behaviors: {
+        noSubscriber: NoSubscriberBehavior.Play,
+        // The model stream is effectively infinite; transient pipeline
+        // stalls (resampler/encoder backpressure) must never let the
+        // default 5-missed-frames (100 ms) rule kill playback permanently.
+        maxMissedFrames: 250,
+      },
     });
     this.resampler = new Resampler({
       inRate: 24000,
@@ -56,20 +72,35 @@ export class TransmitPipeline {
     this.encoder = new prism.opus.Encoder({ rate: 48000, channels: 2, frameSize: 960 });
     this.stream = new PassThrough({ highWaterMark: 1024 * 1024 });
     this.resource = createAudioResource(this.stream, { inputType: StreamType.Opus });
+    this.debug?.onResource?.(this.stream);
 
     this.player.on("error", (err) => {
       log.error({ err: err.message }, "audio player error");
     });
     this.player.on("stateChange", (oldState, newState) => {
-      log.debug({ old: oldState.status, new: newState.status }, "player state");
+      log.info(
+        { old: oldState.status, new: newState.status, missed: (newState as { missedFrames?: number }).missedFrames },
+        "player state change",
+      );
     });
   }
 
   start() {
     this.connection.subscribe(this.player);
     // ffmpeg (24k mono) -> opus encoder -> resource stream
-    this.resampler.stdout.pipe(this.encoder).pipe(this.stream);
+    const enc = this.encoder as prism.opus.Encoder;
+    if (this.debug?.onOpus) {
+      this.resampler.stdout.pipe(this.encoder).pipe(this.stream);
+      enc.on("data", (pkt: Buffer) => this.debug!.onOpus?.(pkt));
+      // The original pipe is still the only writer to `this.stream`; the
+      // listener above just observes encoded packets.
+    } else {
+      this.resampler.stdout.pipe(this.encoder).pipe(this.stream);
+    }
     this.player.play(this.resource);
+    if (this.debug?.noPlayer) {
+      this.player.stop(true);
+    }
 
     // 20 ms monotonic scheduler with drift correction.
     let next = Date.now() + FRAME_MS;
@@ -99,13 +130,18 @@ export class TransmitPipeline {
 
   private tick() {
     if (this.stopped) return;
+    if (this.paused) return; // stdin full; waiting for drain (bounded pipeline)
     const frame = this.queue.length ? this.queue.shift()! : Buffer.alloc(960);
     try {
       const ok = this.resampler.write(frame);
       if (!ok) {
-        // Backpressure: pause input to ffmpeg until drain. We drop nothing
-        // here — the bounded queue above already protects latency.
-        this.resampler.drain().catch(() => {});
+        // ffmpeg's stdin is full: pause writes until it drains so the
+        // pipeline latency stays bounded. Without this, writes pile up
+        // unboundedly, ffmpeg's output stalls, and the player starves.
+        this.paused = true;
+        this.resampler.drain().then(() => {
+          this.paused = false;
+        }).catch(() => {});
       }
       this.frameCounter++;
     } catch (e) {
