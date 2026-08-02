@@ -39,54 +39,49 @@ interface SessionOptions {
 
 /** One guild voice-channel session: connection + pipelines + model session. */
 class VoiceSession {
-  connection: VoiceConnection;
+  connection: VoiceConnection | null = null;
   persona: PersonaSession;
   speakers: SpeakerManager;
-  receive: ReceivePipeline;
-  transmit: TransmitPipeline;
+  receive: ReceivePipeline | null = null;
+  transmit: TransmitPipeline | null = null;
   private silenceTimer: NodeJS.Timeout | null = null;
   private statusTimer: NodeJS.Timeout | null = null;
   private lastInputAt = 0;
   private startedAt = Date.now();
   private lastMetrics: Record<string, unknown> = {};
+  private joined = false;
+  private stopped = false;
 
   constructor(
     private guildId: string,
-    channel: VoiceBasedChannel,
+    private channel: VoiceBasedChannel,
     private opts: SessionOptions,
     private cfg: Config,
     private ownUserId: string,
     private onExit: (reason: string) => void,
   ) {
-    this.connection = joinVoiceChannel({
-      channelId: channel.id,
-      guildId: channel.guild.id,
-      adapterCreator: channel.guild.voiceAdapterCreator,
-      selfDeaf: false, // must NOT self-deafen: we need to receive audio
-      selfMute: false,
-    });
     this.speakers = new SpeakerManager({
       releaseMs: cfg.ACTIVE_SPEAKER_RELEASE_MS,
       ownUserId,
     });
-    this.persona = new PersonaSession();
-    this.receive = new ReceivePipeline(this.connection, this.persona, this.speakers, () => this.noteInputFrame());
-    this.transmit = new TransmitPipeline(this.connection);
+    // Start the model session FIRST and join the voice channel only when it
+    // begins producing audio, so the bot doesn't sit in the channel silently
+    // during the ~8 s warmup.
+    this.persona = new PersonaSession({
+      voice: opts.voice,
+      textPrompt: opts.textPrompt,
+      seed: opts.seed,
+    });
   }
 
   async start(): Promise<void> {
-    this.connection.on(VoiceConnectionStatus.Disconnected, (state) => {
-      log.warn({ guild_id: this.guildId, state: state.status }, "voice disconnected");
-      this.onExit("voice-disconnected");
-    });
-    this.connection.on(VoiceConnectionStatus.Ready, () => {
-      log.info({ guild_id: this.guildId }, "voice connection ready");
-    });
-
     this.persona.on("ready", () => {
       log.info({ guild_id: this.guildId, session_id: this.persona.sessionId }, "model session ready");
     });
-    this.persona.on("audio", (frame) => this.transmit.pushFrame(frame));
+    this.persona.on("audio", (frame) => {
+      if (!this.joined && !this.stopped) this.joinVoice();
+      this.transmit?.pushFrame(frame);
+    });
     this.persona.on("text", (text) => log.info({ guild_id: this.guildId, direction: "out", text }, "model text"));
     this.persona.on("metrics", (m) => {
       this.lastMetrics = { ...m, model_step_ms: m.model_step_ms };
@@ -94,8 +89,6 @@ class VoiceSession {
     this.persona.on("error", (err) => log.warn({ guild_id: this.guildId }, "session error: %s", err.message));
 
     this.persona.start();
-    this.receive.start();
-    this.transmit.start();
 
     // Silence injector: guarantee the adapter keeps receiving 20 ms frames
     // even when no one is speaking (keeps the model stream continuous).
@@ -114,6 +107,7 @@ class VoiceSession {
         {
           guild_id: this.guildId,
           model_ready: st.model_ready,
+          joined: this.joined,
           active_speaker: st.active_speaker,
           input_q: st.queues.input_queue_ms,
           output_q: st.queues.output_queue_ms,
@@ -129,6 +123,42 @@ class VoiceSession {
       );
     }, 5000);
     this.statusTimer.unref();
+
+    // Fallback: if the model never produces audio, join anyway so the bot
+    // isn't left hanging (e.g., an unexpected silent model utterance).
+    setTimeout(() => {
+      if (!this.joined && !this.stopped) {
+        log.warn({ guild_id: this.guildId }, "no model audio within 25s; joining voice anyway");
+        this.joinVoice();
+      }
+    }, 25_000).unref();
+  }
+
+  /** Join the voice channel + start audio pipelines (called on first audio). */
+  private joinVoice() {
+    if (this.joined || this.stopped) return;
+    this.joined = true;
+    log.info({ guild_id: this.guildId }, "model audio starting; joining voice channel");
+    this.connection = joinVoiceChannel({
+      channelId: this.channel.id,
+      guildId: this.channel.guild.id,
+      adapterCreator: this.channel.guild.voiceAdapterCreator,
+      selfDeaf: false, // must NOT self-deafen: we need to receive audio
+      selfMute: false,
+    });
+    this.connection.on(VoiceConnectionStatus.Disconnected, (state) => {
+      log.warn({ guild_id: this.guildId, state: state.status }, "voice disconnected");
+      this.onExit("voice-disconnected");
+    });
+    this.connection.on(VoiceConnectionStatus.Ready, () => {
+      log.info({ guild_id: this.guildId }, "voice connection ready; starting transmit");
+      // Start playback only when the UDP socket is up; the transmit queue
+      // has been buffering the model's audio since the first frame.
+      this.transmit?.start();
+    });
+    this.receive = new ReceivePipeline(this.connection, this.persona, this.speakers, () => this.noteInputFrame());
+    this.transmit = new TransmitPipeline(this.connection);
+    this.receive.start();
   }
 
   noteInputFrame() {
@@ -141,20 +171,26 @@ class VoiceSession {
       model_ready: this.persona.isReady,
       active_speaker: this.speakers.activeSpeaker,
       voice: this.opts.voice,
+      joined: this.joined,
       uptime_s: Math.round((Date.now() - this.startedAt) / 1000),
       queues: this.lastMetrics,
-      receive: this.receive.stats,
-      transmit: this.transmit.stats,
+      receive: this.receive?.stats ?? { frames_sent: 0, subscribed: 0 },
+      transmit: this.transmit?.stats ?? { queue_frames: 0, dropped_frames: 0, frames: 0 },
       speakers: this.speakers.stats,
     };
   }
 
   async stop() {
+    this.stopped = true;
     if (this.silenceTimer) clearInterval(this.silenceTimer);
     if (this.statusTimer) clearInterval(this.statusTimer);
     this.persona.close();
-    this.receive.stop();
-    await this.transmit.stop();
+    this.receive?.stop();
+    if (this.transmit) {
+      await this.transmit.stop();
+    } else if (this.connection) {
+      this.connection.destroy();
+    }
   }
 }
 
@@ -236,13 +272,17 @@ export class Bot {
       this.client.user!.id,
       (reason) => {
         log.warn({ guild_id: interaction.guildId, reason }, "voice session exited; destroying");
-        this.session = null;
+        if (this.session) {
+          const s = this.session;
+          this.session = null;
+          s.stop().catch(() => {});
+        }
       },
     );
     this.session = session;
     await session.start();
     await interaction.editReply({
-      content: `Joined ${channel.name} and opened a PersonaPlex session (voice=${this.sessionOptions.voice}).`,
+      content: `Preparing a PersonaPlex session (voice=${this.sessionOptions.voice})… I'll join ${channel.name} and start speaking in a moment (~10 s).`,
     });
   }
 

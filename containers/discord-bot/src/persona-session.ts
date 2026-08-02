@@ -35,6 +35,12 @@ export interface PersonaSessionEvents {
   closed: () => void;
 }
 
+export interface PersonaStartOptions {
+  voice: string;
+  textPrompt: string;
+  seed: number;
+}
+
 /**
  * Client for the protocol-adapter WebSocket API (raw 24 kHz mono s16le PCM).
  * Maintains bounded input/output frame queues and reconnects with
@@ -44,6 +50,7 @@ export interface PersonaSessionEvents {
 export class PersonaSession extends EventEmitter {
   private ws: WebSocket | null = null;
   private cfg = loadConfig();
+  private startOpts: PersonaStartOptions;
   private closed = false;
   private reconnectDelay = 1000;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -57,6 +64,15 @@ export class PersonaSession extends EventEmitter {
   private sendScheduled = false;
   private _sessionId = "";
   private startedAt = 0;
+
+  constructor(startOpts?: Partial<PersonaStartOptions>) {
+    super();
+    this.startOpts = {
+      voice: startOpts?.voice ?? this.cfg.PERSONAPLEX_VOICE,
+      textPrompt: startOpts?.textPrompt ?? this.cfg.PERSONAPLEX_TEXT_PROMPT,
+      seed: startOpts?.seed ?? this.cfg.PERSONAPLEX_SEED,
+    };
+  }
 
   get sessionId() {
     return this._sessionId;
@@ -150,7 +166,6 @@ export class PersonaSession extends EventEmitter {
   }
 
   private sendStart() {
-    const cfg = this.cfg;
     const msg = JSON.stringify({
       type: "start",
       input_sample_rate: 24000,
@@ -158,9 +173,9 @@ export class PersonaSession extends EventEmitter {
       output_sample_rate: 24000,
       output_channels: 1,
       sample_format: "s16le",
-      voice: cfg.PERSONAPLEX_VOICE,
-      text_prompt: cfg.PERSONAPLEX_TEXT_PROMPT,
-      seed: cfg.PERSONAPLEX_SEED,
+      voice: this.startOpts.voice,
+      text_prompt: this.startOpts.textPrompt,
+      seed: this.startOpts.seed,
     });
     this.ws?.send(msg);
     this.pendingStart = true;

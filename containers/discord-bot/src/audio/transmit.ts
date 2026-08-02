@@ -17,8 +17,11 @@ const log = createLogger("transmit");
 
 export const OUT_FRAME_BYTES = 3840; // 20 ms of s16le stereo @ 48 kHz
 
-// Model -> Discord bound (plan §9: 300 ms = 15 frames).
-const OUTPUT_QUEUE_FRAMES = 15;
+// Model -> Discord bound. Steady state hovers at ~2-5 frames (drain rate
+// equals model production rate); the cap must also absorb the ~1 s voice-
+// connection join window at session start (the bot joins on first audio and
+// buffers the greeting until the UDP socket is ready).
+const OUTPUT_QUEUE_FRAMES = 100; // 2 s ceiling
 const FRAME_MS = 20;
 
 export interface TransmitDebugHooks {
@@ -52,6 +55,13 @@ export class TransmitPipeline {
   private stopped = false;
   private frameCounter = 0;
   private paused = false;
+  private speaking = true;
+  private silentTicks = 0;
+  // RMS below this = silence; after this many consecutive silent 20 ms
+  // frames the Discord speaking flag is cleared (default player behavior
+  // keeps it lit while silence frames flow).
+  private readonly SILENCE_RMS = 200;
+  private readonly SPEAKING_OFF_AFTER = 8; // 160 ms
 
   constructor(private connection: VoiceConnection, private debug?: TransmitDebugHooks) {
     this.player = createAudioPlayer({
@@ -130,6 +140,17 @@ export class TransmitPipeline {
     this.queue.push(frame);
   }
 
+  /** RMS of a 20 ms s16le mono 24 kHz frame. */
+  private isSilent(frame: Buffer): boolean {
+    let sumSq = 0;
+    const n = Math.floor(frame.length / 2);
+    for (let i = 0; i < n; i++) {
+      const s = frame.readInt16LE(i * 2);
+      sumSq += s * s;
+    }
+    return Math.sqrt(sumSq / n) < this.SILENCE_RMS;
+  }
+
   get stats() {
     return { queue_frames: this.queue.length, dropped_frames: this.droppedFrames, frames: this.frameCounter };
   }
@@ -138,6 +159,29 @@ export class TransmitPipeline {
     if (this.stopped) return;
     if (this.paused) return; // stdin full; waiting for drain (bounded pipeline)
     const frame = this.queue.length ? this.queue.shift()! : Buffer.alloc(960);
+    // Toggle the Discord speaking flag with actual audio activity.
+    const silent = this.isSilent(frame);
+    if (silent) {
+      this.silentTicks++;
+      if (this.speaking && this.silentTicks >= this.SPEAKING_OFF_AFTER) {
+        this.speaking = false;
+        try {
+          this.connection.setSpeaking(false);
+        } catch {
+          /* connection may not be ready */
+        }
+      }
+    } else {
+      this.silentTicks = 0;
+      if (!this.speaking) {
+        this.speaking = true;
+        try {
+          this.connection.setSpeaking(true);
+        } catch {
+          /* connection may not be ready */
+        }
+      }
+    }
     try {
       const ok = this.resampler.write(frame);
       if (!ok) {
