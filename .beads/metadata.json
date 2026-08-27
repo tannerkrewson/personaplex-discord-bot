@@ -1,7 +1,0 @@
-{
-  "database": "dolt",
-  "backend": "dolt",
-  "dolt_mode": "embedded",
-  "dolt_database": "personaplex_discord_bot",
-  "project_id": "c86723d0-ef1d-41f2-b4d6-80b722d92638"
-}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full self-test (plan §13/§21). Run from the repo root.
+# Full local self-test. Run from the repository root.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

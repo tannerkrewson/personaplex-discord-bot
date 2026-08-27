@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Synthetic PersonaPlex protocol test (plan §14).
+Synthetic PersonaPlex protocol test.
 
 Connects to the internal protocol adapter (ws://127.0.0.1:8765/session),
 streams a 15-second 24 kHz mono fixture in wall-clock time as 20 ms PCM
@@ -199,7 +199,7 @@ async def run_test(args) -> dict:
     metrics["output_rms"] = round(rms(output_pcm), 1)
     metrics["first_audio_latency_s"] = round(first_audio_at, 3) if first_audio_at is not None else None
     metrics["wall_s"] = round(wall, 3)
-    # Streaming realtime factor over a SUSTAINED interval (plan §14): exclude
+    # Measure the steady-state realtime factor. Exclude
     # the first seconds of generation (model warmup/system-prompt tail) and
     # measure the steady-state rate over the last 10 s of received output.
     if first_audio_at is not None and len(output_ts) > 1:

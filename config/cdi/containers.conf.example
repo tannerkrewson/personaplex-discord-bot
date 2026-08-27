@@ -3,5 +3,5 @@ cgroup_manager = "systemd"
 cdi_spec_dirs = [
   "/etc/cdi",
   "/var/run/cdi",
-  "/home/tannerkrewson/.config/cdi",
+  "/home/your-user/.config/cdi",
 ]

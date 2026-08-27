@@ -466,7 +466,7 @@ async def main():
     app.router.add_get("/session", handle_session)
     app.router.add_get("/", handle_healthz)
 
-    # Separate health app on port 8766 (plan §7).
+    # Keep health checks separate from the session endpoint.
     health_app = web.Application()
     health_app.router.add_get("/healthz", handle_healthz)
     health_app.router.add_get("/", handle_healthz)

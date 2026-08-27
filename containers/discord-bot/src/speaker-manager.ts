@@ -3,7 +3,7 @@ import { createLogger } from "./logger.js";
 const log = createLogger("speakers");
 
 /**
- * Active-speaker policy (plan §1):
+ * Active-speaker policy:
  *   1. Ignore bots, including this bot.
  *   2. First human whose speaking event starts becomes the active speaker.
  *   3. Continue forwarding that member's audio while they speak.

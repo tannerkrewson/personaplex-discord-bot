@@ -1,4 +1,4 @@
-# Upstream versions
+# Upstream Dependencies
 
 Pinned submodules and their exact commits. Update this file whenever a submodule is bumped.
 
@@ -14,6 +14,8 @@ Pinned submodules and their exact commits. Update this file whenever a submodule
 - Commit: `3607fa0e1b9e94a924b58962bd6a39f6c3e6a0c6`
 - Role: community quantized (bitsandbytes 8-bit) PersonaPlex implementation; candidate loader/server code for the GPU container.
 
-## Reference client (behavioral, not vendored)
+## Reference Client (Not Vendored)
 
-- LiveKit NVIDIA plugin (`livekit-plugins-nvidia[personaplex]`): used as a behavioral reference for the native PersonaPlex WebSocket client protocol. Not committed; see `diagnostics/livekit-personaplex-protocol.txt`.
+- LiveKit NVIDIA plugin (`livekit-plugins-nvidia[personaplex]`): used as a
+  behavioral reference for the native PersonaPlex WebSocket client protocol.
+  It is not required at runtime.

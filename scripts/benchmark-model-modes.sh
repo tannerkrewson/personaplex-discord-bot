@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model benchmarking + automatic fallback (plan §16).
+# Compare model loading modes and record their results.
 # Tests modes in order: 8bit fp8 8bit-cpu-mimi minimal-offload 4bit
 set -euo pipefail
 

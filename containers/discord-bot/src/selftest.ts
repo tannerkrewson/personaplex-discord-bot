@@ -1,5 +1,5 @@
 /**
- * Discord audio self-test WITHOUT Discord (plan §15).
+ * Discord audio self-test without a Discord connection.
  *
  * Exercises the exact production codecs, sample rates, resamplers, and model
  * stream used by the live bot:

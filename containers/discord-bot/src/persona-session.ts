@@ -8,7 +8,7 @@ const log = createLogger("persona-session");
 export const FRAME_BYTES = 960; // 20 ms of s16le mono @ 24 kHz
 export const FRAME_MS = 20;
 
-// Bounded queues (plan §9)
+// Bounded queues prevent slow model output from growing memory without limit.
 export const INPUT_QUEUE_MS = 200; // Discord -> model
 export const OUTPUT_QUEUE_MS = 300; // model -> Discord
 export const INPUT_QUEUE_FRAMES = INPUT_QUEUE_MS / FRAME_MS;

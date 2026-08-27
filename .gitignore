@@ -1,8 +1,8 @@
-# Beads / Dolt files (added by bd init)
+# Local issue tracker and Dolt files
+.beads/
 .dolt/
 *.db
 .beads-credential-key
-.beads/proxieddb/
 
 # Credentials
 .env
@@ -12,11 +12,8 @@
 # Runtime state and caches
 cache/
 state/
-diagnostics/*.log
-diagnostics/*.wav
-diagnostics/*.raw
-diagnostics/*.pcm
-diagnostics/*.jsonl
+diagnostics/*
+!diagnostics/.gitkeep
 
 # Node / Python build artifacts
 node_modules/
